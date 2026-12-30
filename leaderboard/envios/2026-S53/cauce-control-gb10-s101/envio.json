@@ -1,0 +1,40 @@
+{
+  "nombre": "cauce-control-gb10-s101",
+  "autores": [
+    "Javipercor"
+  ],
+  "semana": "2026-S53",
+  "base": "baseline",
+  "aporta": "Reproducción local completa de Cauce Léxico (PR #48, EduardGilM) en una sola NVIDIA GB10 en BF16 compilado como control pareado para la campaña de ramas compartidas (1,0388 BPB).",
+  "cambios": [
+    "Reproducción exacta de la receta Cauce Léxico (12L d=768, pares 65536, puntero 64, Muon+AdamW, 500M tokens, semilla 101) en 1× NVIDIA GB10 con entropía Triton-16k y prefijo compartido al 50 %."
+  ],
+  "codigo": "https://github.com/Javipercor/parametro-golfo/commit/95e383658947f645d05a50f6af44bdb8451322e5",
+  "pesos": {
+    "repo": "javipercor/minigolfo-cauce-control-gb10-s101",
+    "revision": "7eb2861bca0b794853b08174849b89e91c7f7045"
+  },
+  "parametros": {
+    "totales": 97989712,
+    "activos": 97989712
+  },
+  "tokens": 500000000,
+  "flops": 296878173974720000,
+  "como_se_cuentan_los_flops": "Contabilidad exacta de Cauce Léxico (6*N_proy*D=2.4364e+17 + atención causal y puntero=2.7868e+16 + Muon NS=2.5367e+16 + EMA e índices=5.8874e+12 = 2.9688e+17); 6*N_act*D=2.9397e+17; se declara max=2.9688e+17 <= 3e17.",
+  "semilla": 101,
+  "revision_datos": "afaac338583a34e7437504a26f2bfb12f7424285",
+  "gpu": "NVIDIA GB10",
+  "horas_gpu": 5.9844,
+  "tokens_por_s": 23208.0,
+  "vram_max_gb": 12.22,
+  "hiperparametros": {
+    "arquitectura": "CauceLM 12L d=768 h=2176 head_dim=64 XSA GatedAttn pares=65536 puntero=64",
+    "optimizador": "Muon (NS=5, lr=0.01) + AdamW (tokens/pares/cabeza)",
+    "lote": 25,
+    "micro": 25,
+    "pasos": 20000,
+    "contexto": 1000,
+    "variante": "control",
+    "precision": "BF16 compilado (evaluación FP32)"
+  }
+}
