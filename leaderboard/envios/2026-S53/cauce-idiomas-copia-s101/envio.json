@@ -1,0 +1,42 @@
+{
+  "nombre": "cauce-idiomas-copia-s101",
+  "autores": [
+    "Javipercor"
+  ],
+  "semana": "2026-S53",
+  "base": "baseline",
+  "aporta": "Ponderación progresiva por idioma + refuerzo causal de copia al repetir sufijos de 5 tokens (copy_suffix=5) entrenado desde el 50 % sobre Cauce Léxico: 1,0375 BPB (-1,28 mBPB vs control local).",
+  "cambios": [
+    "Basado en Cauce Léxico (PR #48, EduardGilM) desde el mismo prefijo compartido al 50 % (paso 10.000, 250M tokens).",
+    "Combina ponderación progresiva por idioma (alfa 0->0,5 en 50-75 %, fija en 75-100 %) con refuerzo causal de copia 2x sobre coincidencias exactas de sufijo de 5 tokens renormalizando la mezcla.",
+    "Reduce el BPB ponderado de 1,0388 (control local) y 1,0382 (solo idiomas) a 1,0375 (-1,28 mBPB vs control, IC 95 % [-1,71, -0,89] mBPB, 394/600 docs; -0,74 mBPB vs solo idiomas mejorando las cuatro lenguas)."
+  ],
+  "codigo": "https://github.com/Javipercor/parametro-golfo/commit/95e383658947f645d05a50f6af44bdb8451322e5",
+  "pesos": {
+    "repo": "javipercor/minigolfo-cauce-idiomas-copia-s101",
+    "revision": "670ede1af4251f760ab71dab7a7a512388bb9b1d"
+  },
+  "parametros": {
+    "totales": 97989712,
+    "activos": 97989712
+  },
+  "tokens": 500000000,
+  "flops": 296886186974720000,
+  "como_se_cuentan_los_flops": "Contabilidad exacta de Cauce Léxico (6*N_proy*D=2.4364e+17 + atención causal y puntero=2.7868e+16 + Muon NS=2.5367e+16 + sufijo 5-grama=8.0120e+12 + EMA/índices/idiomas=5.8884e+12 = 2.9689e+17); 6*N_act*D=2.9397e+17; se declara max=2.9689e+17 <= 3e17.",
+  "semilla": 101,
+  "revision_datos": "afaac338583a34e7437504a26f2bfb12f7424285",
+  "gpu": "NVIDIA GB10",
+  "horas_gpu": 6.0823,
+  "tokens_por_s": 22835.0,
+  "vram_max_gb": 12.33,
+  "hiperparametros": {
+    "arquitectura": "CauceLM 12L d=768 h=2176 head_dim=64 XSA GatedAttn pares=65536 puntero=64 copy_suffix=5",
+    "optimizador": "Muon (NS=5, lr=0.01) + AdamW (tokens/pares/cabeza)",
+    "lote": 25,
+    "micro": 25,
+    "pasos": 20000,
+    "contexto": 1000,
+    "variante": "idiomas-copia",
+    "precision": "BF16 compilado (evaluación FP32)"
+  }
+}
