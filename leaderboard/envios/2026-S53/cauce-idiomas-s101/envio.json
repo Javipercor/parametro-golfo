@@ -1,0 +1,42 @@
+{
+  "nombre": "cauce-idiomas-s101",
+  "autores": [
+    "Javipercor"
+  ],
+  "semana": "2026-S53",
+  "base": "baseline",
+  "aporta": "Ponderación progresiva por idioma (alfa 0->0,5 en 50-75 %, fija en 75-100 %) sobre Cauce Léxico manteniendo intacto el orden de datos y el presupuesto: 1,0382 BPB (-0,54 mBPB vs control local).",
+  "cambios": [
+    "Basado en Cauce Léxico (PR #48, EduardGilM) con el mismo prefijo común hasta 250M tokens (paso 10.000).",
+    "Activa ponderación progresiva por idioma por fila desde el paso 10.001 (alfa: 0->0,50 en pasos 10.001-15.000 y constante en 15.001-20.000) manteniendo orden secuencial estricto de las 500.000 filas.",
+    "Mejora el BPB ponderado de 1,0388 (control local) a 1,0382 (-0,54 mBPB, IC 95 % [-0,97, -0,13] mBPB, 382/600 documentos)."
+  ],
+  "codigo": "https://github.com/Javipercor/parametro-golfo/commit/95e383658947f645d05a50f6af44bdb8451322e5",
+  "pesos": {
+    "repo": "javipercor/minigolfo-cauce-idiomas-s101",
+    "revision": "6ed029f0778c04e11564c3d72a3093ad5e6f8870"
+  },
+  "parametros": {
+    "totales": 97989712,
+    "activos": 97989712
+  },
+  "tokens": 500000000,
+  "flops": 296878174974720000,
+  "como_se_cuentan_los_flops": "Contabilidad exacta de Cauce Léxico (6*N_proy*D=2.4364e+17 + atención causal y puntero=2.7868e+16 + Muon NS=2.5367e+16 + EMA e índices=5.8874e+12 = 2.9688e+17); 6*N_act*D=2.9397e+17; se declara max=2.9688e+17 <= 3e17.",
+  "semilla": 101,
+  "revision_datos": "afaac338583a34e7437504a26f2bfb12f7424285",
+  "gpu": "NVIDIA GB10",
+  "horas_gpu": 5.9848,
+  "tokens_por_s": 23207.0,
+  "vram_max_gb": 12.22,
+  "hiperparametros": {
+    "arquitectura": "CauceLM 12L d=768 h=2176 head_dim=64 XSA GatedAttn pares=65536 puntero=64",
+    "optimizador": "Muon (NS=5, lr=0.01) + AdamW (tokens/pares/cabeza)",
+    "lote": 25,
+    "micro": 25,
+    "pasos": 20000,
+    "contexto": 1000,
+    "variante": "idiomas",
+    "precision": "BF16 compilado (evaluación FP32)"
+  }
+}
