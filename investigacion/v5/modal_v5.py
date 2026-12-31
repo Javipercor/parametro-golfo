@@ -288,13 +288,102 @@ def run_full_remote(
     return {"resumen": resumen, "pr149": pr149, "official_eval": eval_results}
 
 
+def _build_one_order_worker(args_tuple):
+    tok_path, n_s0, row_indices, out_dir_str, order, minc, rare_mask = args_tuple
+    import numpy as np
+    from pathlib import Path
+    import sys
+    sys.path.insert(0, "/code")
+    from memoria_v2 import build_csr_exact64_tables
+    tok_mm = np.memmap(tok_path, dtype=np.uint16, mode="r", shape=(n_s0, 1001))
+    info = build_csr_exact64_tables(tok_mm, row_indices, Path(out_dir_str), orders=(order,), minc=minc, rare_mask=rare_mask)
+    return order, info["entries"][str(order)]
+
+
+@app.function(image=image_v5, volumes={VOL_PATH: vol}, cpu=8, memory=98304, timeout=3600)
+def build_csr_table_cpu_remote(base_run_name: str, work_name: str, table_spec: dict) -> dict:
+    """Construye 1 tabla CSR Exact-64 en contenedor solo-CPU (75x más barato que B200) paralelizando órdenes."""
+    import concurrent.futures
+    import numpy as np
+
+    sys.path.insert(0, "/code")
+    from memoria_v2 import DEFAULT_ORDERS, compute_rare_token_mask, select_stratified_fitset
+
+    vol.reload()
+    base_dir = Path(VOL_PATH) / "runs" / base_run_name
+    cache_dir = Path(VOL_PATH) / "cache"
+    work_dir = Path(VOL_PATH) / "work_memv2" / work_name
+    out_dir = work_dir / table_spec["dir_name"]
+    if (out_dir / "info.json").is_file():
+        return {"dir_name": table_spec["dir_name"], "cached": True}
+
+    receta = json.loads((base_dir / "receta.json").read_text(encoding="utf-8"))
+    meta_s0 = json.loads((cache_dir / "shard_0.json").read_text(encoding="utf-8"))
+    n_s0 = int(meta_s0["num_rows"])
+    tok_path = str(cache_dir / "shard_0_tokens.uint16")
+    tok_mm = np.memmap(tok_path, dtype=np.uint16, mode="r", shape=(n_s0, 1001))
+    lids = np.asarray(np.memmap(cache_dir / "shard_0_lang.int8", dtype=np.int8, mode="r", shape=(n_s0,))[:500_000])
+    is_w = np.asarray(np.memmap(cache_dir / "shard_0_wiki.uint8", dtype=np.uint8, mode="r", shape=(n_s0,))[:500_000])
+
+    kind = table_spec["kind"]
+    if kind == "fit_500":
+        fit100 = select_stratified_fitset(lids, is_w, 265_000, 365_000, n_wiki_per_lang=320, n_web_per_lang=80)
+        keep_m = np.ones(500_000, dtype=bool)
+        keep_m[fit100] = False
+        row_indices = np.flatnonzero(keep_m).astype(np.int64)
+    elif kind == "full_500":
+        row_indices = np.arange(500_000, dtype=np.int64)
+    else:
+        pct = int(table_spec["pct"])
+        rows_seen = min(500_000, (int(receta["steps"]) * pct // 100) * int(receta["batch"]))
+        if kind == "full_pct":
+            row_indices = np.arange(rows_seen, dtype=np.int64)
+        else:
+            n_w = {10: 50, 25: 60, 50: 70}.get(pct, 60)
+            n_b = {10: 13, 25: 15, 50: 18}.get(pct, 15)
+            pool_lo = max(0, rows_seen - max(25_000, rows_seen // 4))
+            fit_rows = select_stratified_fitset(lids, is_w, pool_lo, rows_seen, n_wiki_per_lang=n_w, n_web_per_lang=n_b)
+            keep_m = np.ones(rows_seen, dtype=bool)
+            keep_m[fit_rows] = False
+            row_indices = np.flatnonzero(keep_m).astype(np.int64)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rare_mask = compute_rare_token_mask(tok_mm, row_indices)
+    np.save(out_dir / "rare_mask.npy", rare_mask.astype(np.uint8))
+
+    orders = DEFAULT_ORDERS
+    # Paralelizar hasta 3 órdenes simultáneos en 96 GB RAM (~3x más rápido sin presión de memoria)
+    work_items = [(tok_path, n_s0, row_indices, str(out_dir), o, 2, rare_mask) for o in orders]
+    entries = {}
+    with concurrent.futures.ProcessPoolExecutor(max_workers=3) as ex:
+        for o, ent in ex.map(_build_one_order_worker, work_items):
+            entries[str(o)] = ent
+
+    bytes_total = sum(
+        (out_dir / f"{pfx}_{o}.npy").stat().st_size
+        for o in orders
+        for pfx in ("ck", "cb", "cs", "coff", "ptok", "pa")
+    )
+    info = {
+        "n_rows": int(len(row_indices)),
+        "orders": list(orders),
+        "minc": 2,
+        "entries": entries,
+        "bytes_total": int(bytes_total),
+    }
+    (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    vol.commit()
+    print(f"[CPU-TABLE DONE] {table_spec['dir_name']}: {len(row_indices):,} rows, {bytes_total/1e6:.1f} MB", flush=True)
+    return {"dir_name": table_spec["dir_name"], "n_rows": int(len(row_indices)), "mb": round(bytes_total / 1e6, 2)}
+
+
 @app.function(image=image_v5, volumes={VOL_PATH: vol}, gpu="B200", cpu=16, memory=65536, timeout=7200)
-def run_memoria_v2_remote(base_run_name: str, out_run_name: str, steps: int = 200) -> dict:
+def run_memoria_v2_remote(base_run_name: str, out_run_name: str, work_name: str, steps: int = 200) -> dict:
     vol.reload()
     base_dir = Path(VOL_PATH) / "runs" / base_run_name
     out_dir = Path(VOL_PATH) / "runs" / out_run_name
     cache_dir = Path(VOL_PATH) / "cache"
-    work_dir = Path(VOL_PATH) / "work_memv2" / out_run_name
+    work_dir = Path(VOL_PATH) / "work_memv2" / work_name
     cmd = [
         sys.executable, "/code/fit_memoria_v2.py",
         "--run", str(base_dir),
@@ -422,15 +511,50 @@ def run_v5_full(
 @app.local_entrypoint()
 def run_memoria_v2(
     base_run_name: str = "golfo-titan-v5-s102",
-    out_run_name: str = "golfo-titan-v5-memoria-v2-s102",
+    out_run_name: str = "golfo-titan-v5-memoria-v21-s102",
+    work_name: str = "golfo-titan-v5-memoria-v2-s102",
     steps: int = 200,
 ):
+    # Fase 1: reutilizar 7 tablas cacheadas y construir SOLO T_fit_498400_v21 en solo-CPU (~3.5 min, ~$0.05!)
+    specs = [
+        {"dir_name": "T_fit_ck_010", "kind": "fit_pct", "pct": 10},
+        {"dir_name": "T_full_ck_010", "kind": "full_pct", "pct": 10},
+        {"dir_name": "T_fit_ck_025", "kind": "fit_pct", "pct": 25},
+        {"dir_name": "T_full_ck_025", "kind": "full_pct", "pct": 25},
+        {"dir_name": "T_fit_ck_050", "kind": "fit_pct", "pct": 50},
+        {"dir_name": "T_full_ck_050", "kind": "full_pct", "pct": 50},
+        {"dir_name": "T_fit_498400_v21", "kind": "fit_500"},
+        {"dir_name": "T_full_500000", "kind": "full_500"},
+    ]
+    print("FASE 1: Verificando/construyendo tablas CSR-64 en solo-CPU...", flush=True)
+    tbl_res = list(
+        build_csr_table_cpu_remote.map(
+            [base_run_name] * len(specs),
+            [work_name] * len(specs),
+            specs,
+        )
+    )
+    print("TABLAS_CSR64_LISTAS:", json.dumps(tbl_res, indent=2), flush=True)
+
+    # Fase 2: ajuste CV-4 (tau=1.0 fijo) + Zero-Loss Table Swap + PR #149 + eval oficial 5/5 FP32 en 1× B200!
     res = run_memoria_v2_remote.remote(
         base_run_name=base_run_name,
         out_run_name=out_run_name,
+        work_name=work_name,
         steps=steps,
     )
     out_p = Path(f"resultados/v5/{out_run_name}_modal_summary.json")
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(res, indent=2))
+
+
+@app.local_entrypoint()
+def publish_hf(
+    run_name: str,
+    repo_suffix: str,
+    card_file: str,
+):
+    card_md = Path(card_file).read_text(encoding="utf-8")
+    res = publish_hf_remote.remote(run_name=run_name, repo_suffix=repo_suffix, card_md=card_md)
+    print("HF_PUBLISHED:", json.dumps(res, indent=2))

@@ -276,24 +276,117 @@ def extract_fit_cache(
     }
 
 
-def _eval_gate_on_subset(gate, cache: dict, row_mask: torch.Tensor, device: str, state_drop: float = 0.0):
-    """Calcula la pérdida funcional EXACTA en BPB ponderado (0,40/0,20/0,20/0,20, sin y==EOS) sobre `row_mask`."""
+def _prepare_gpu_cache(cache: dict, device: str) -> dict:
+    """Mueve el caché a GPU UNA sola vez y precalcula índices estáticos (torch.unique, is_top, is_y) -> ~50x más rápido."""
     T = cache["T"]
     orders = cache["orders"]
     V = 16384
-    n_rows_all = cache["n_rows"]
-    n_pos_all = n_rows_all * T
+    n_rows = cache["n_rows"]
+    n_pos = n_rows * T
 
-    # Posiciones activas (trabajamos sobre todo el caché en GPU porque son solo ~1,6M posiciones = ~300 MB!)
-    ent0 = cache["ent0"].to(device)
-    lmax0 = cache["lmax0"].to(device)
-    ltdoc = cache["ltdoc"].to(device)
-    lpy = cache["lpy"].to(device)
-    logz_g = cache["logz_grid"].float().to(device)
-    ent_g = cache["ent_grid"].float().to(device)
-    xf = cache["x_final"].float().to(device)
-    mix = cache["mix_probs"].to(device)
-    y_flat = cache["y"].reshape(-1).to(device)
+    y_bt = cache["y"].to(device)
+    y_flat = y_bt.reshape(-1)
+    valid_y = (y_bt != EOS_ID).float()
+    tb_bt = cache["tok_bytes"].to(device) * valid_y
+
+    ord_gpu = []
+    all_r_l, all_t_l, all_lp_l = [], [], []
+    for oi in range(len(orders)):
+        hit = cache["ord_hit"][oi].to(device)
+        B_bt = cache["ord_B"][oi].to(device)
+        S_bt = cache["ord_S"][oi].to(device)
+        cnt_bt = cache["ord_cnt"][oi].to(device)
+        H_bt = cache["ord_H"][oi].to(device)
+        maxf_bt = cache["ord_maxf"][oi].to(device)
+        ff = hit.float()
+        base_feats = [
+            ff,
+            ff * torch.log1p(B_bt),
+            ff * (S_bt / B_bt),
+            ff * H_bt,
+            ff * maxf_bt,
+            ff * torch.log1p(cnt_bt),
+        ]
+        ed = cache["edges"][oi]
+        if ed["r"].numel() > 0:
+            r = ed["r"].long().to(device)
+            tok = ed["t"].long().to(device)
+            a_raw = ed["a"].float().to(device)
+            lp_base = ed["lp"].float().to(device)
+            b_row = B_bt.reshape(-1)[r]
+            frac_b = a_raw / b_row
+            is_top = frac_b >= (maxf_bt.reshape(-1)[r] - 1e-7)
+            is_y = (tok == y_flat[r])
+            r_y = r[is_y] if is_y.any() else None
+            all_r_l.append(r)
+            all_t_l.append(tok)
+            all_lp_l.append(lp_base)
+            edge_d = {
+                "r": r, "tok": tok, "a_raw": a_raw, "lp_base": lp_base,
+                "b_row": b_row, "frac_b": frac_b, "is_top": is_top, "is_y": is_y, "r_y": r_y,
+            }
+        else:
+            edge_d = None
+        ord_gpu.append({"hit": hit, "ff": ff, "B_bt": B_bt, "base_feats": base_feats, "edge": edge_d})
+
+    poe_static = None
+    if all_r_l:
+        all_r = torch.cat(all_r_l)
+        all_t = torch.cat(all_t_l)
+        all_lp = torch.cat(all_lp_l)
+        keys = all_r * V + all_t
+        uniq_keys, inv = torch.unique(keys, return_inverse=True)
+        u_r = uniq_keys // V
+        u_t = uniq_keys % V
+        # lp_base es idéntico para todas las copias de (r, t): basta tomar un valor por clave única
+        lp_u = torch.full((uniq_keys.numel(),), -1e9, device=device, dtype=torch.float32)
+        lp_u.scatter_reduce_(0, inv, all_lp, reduce="amax", include_self=False)
+        is_uy = (u_t == y_flat[u_r])
+        poe_static = {
+            "n_uniq": int(uniq_keys.numel()),
+            "inv": inv,
+            "u_r": u_r,
+            "lp_u": lp_u,
+            "is_uy": is_uy,
+            "ur_y": u_r[is_uy] if is_uy.any() else None,
+        }
+
+    return {
+        "n_rows": n_rows,
+        "T": T,
+        "n_pos": n_pos,
+        "orders": orders,
+        "ent0": cache["ent0"].to(device),
+        "lmax0": cache["lmax0"].to(device),
+        "ltdoc": cache["ltdoc"].to(device),
+        "lpy": cache["lpy"].to(device),
+        "logz_g": cache["logz_grid"].float().to(device),
+        "ent_g": cache["ent_grid"].float().to(device),
+        "xf": cache["x_final"].float().to(device),
+        "mix": cache["mix_probs"].to(device),
+        "valid_y": valid_y,
+        "tb_bt": tb_bt,
+        "lids": cache["lids"].to(device),
+        "ord": ord_gpu,
+        "poe": poe_static,
+    }
+
+
+def _eval_gate_on_subset(gate, gcache: dict, row_mask: torch.Tensor, device: str, state_drop: float = 0.0):
+    """Calcula la pérdida funcional EXACTA en BPB ponderado (0,40/0,20/0,20/0,20, sin y==EOS) sobre `row_mask`."""
+    T = gcache["T"]
+    orders = gcache["orders"]
+    n_rows_all = gcache["n_rows"]
+    n_pos_all = gcache["n_pos"]
+
+    ent0 = gcache["ent0"]
+    lmax0 = gcache["lmax0"]
+    ltdoc = gcache["ltdoc"]
+    lpy = gcache["lpy"]
+    logz_g = gcache["logz_g"]
+    ent_g = gcache["ent_g"]
+    xf = gcache["xf"]
+    mix = gcache["mix"]
 
     tau = gate.compute_tau(ent0, lmax0, ltdoc, mix)
     logz = _interp_logz(logz_g, tau)
@@ -311,53 +404,42 @@ def _eval_gate_on_subset(gate, cache: dict, row_mask: torch.Tensor, device: str,
     ord_edge_cache = []
 
     for oi in range(len(orders)):
-        hit = cache["ord_hit"][oi].to(device)
-        B_bt = cache["ord_B"][oi].to(device)
-        S_bt = cache["ord_S"][oi].to(device)
-        cnt_bt = cache["ord_cnt"][oi].to(device)
-        H_bt = cache["ord_H"][oi].to(device)
-        maxf_bt = cache["ord_maxf"][oi].to(device)
-        ed = cache["edges"][oi]
+        og = gcache["ord"][oi]
+        hit = og["hit"]
+        ff = og["ff"]
+        B_bt = og["B_bt"]
+        ed = og["edge"]
 
         agree = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
         pred_argm = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
         S_disc = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
         frac_disc_y = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
 
-        if ed["r"].numel() > 0:
-            r = ed["r"].long().to(device)
-            tok = ed["t"].long().to(device)
-            a_raw = ed["a"].float().to(device)
-            lp_base = ed["lp"].float().to(device)
-            b_row = B_bt.reshape(-1)[r]
-            frac_b = a_raw / b_row
+        if ed is not None:
+            r = ed["r"]
+            a_raw = ed["a_raw"]
+            lp_base = ed["lp_base"]
+            b_row = ed["b_row"]
+            frac_b = ed["frac_b"]
             p_v = (lp_base * tau_flat[r] - logz_flat[r]).exp()
 
             agree.index_add_(0, r, p_v * frac_b)
-            is_top = frac_b >= (maxf_bt.reshape(-1)[r] - 1e-7)
-            top_p = torch.where(is_top, p_v, torch.zeros_like(p_v))
+            top_p = torch.where(ed["is_top"], p_v, torch.zeros_like(p_v))
             pred_argm.scatter_reduce_(0, r, top_p, reduce="amax", include_self=True)
 
             a_disc = (a_raw - discs[oi]).clamp_min(0.0)
             S_disc.index_add_(0, r, a_disc)
             fd_edge = a_disc / b_row
-            is_y = (tok == y_flat[r])
-            if is_y.any():
-                frac_disc_y.index_add_(0, r[is_y], fd_edge[is_y])
-            ord_edge_cache.append((r, tok, fd_edge, p_v, S_disc.view(n_rows_all, T), B_bt, frac_disc_y))
+            if ed["r_y"] is not None:
+                frac_disc_y.index_add_(0, ed["r_y"], fd_edge[ed["is_y"]])
+            ord_edge_cache.append((r, fd_edge, S_disc.view(n_rows_all, T), B_bt, frac_disc_y))
         else:
             ord_edge_cache.append(None)
 
-        ff = hit.float()
         ord_feats.append(
             torch.stack(
-                [
-                    ff,
-                    ff * torch.log1p(B_bt),
-                    ff * (S_bt / B_bt),
-                    ff * H_bt,
-                    ff * maxf_bt,
-                    ff * torch.log1p(cnt_bt),
+                og["base_feats"]
+                + [
                     ff * torch.log(agree.view(n_rows_all, T).clamp_min(1e-6)),
                     ff * torch.log(pred_argm.view(n_rows_all, T).clamp_min(1e-6)),
                 ],
@@ -370,39 +452,30 @@ def _eval_gate_on_subset(gate, cache: dict, row_mask: torch.Tensor, device: str,
     coef = w[..., 0]
     p_add_y = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
 
-    all_r_l, all_t_l, poe_q_l, all_pv_l = [], [], [], []
-    w_ord_sum = w[..., 1 : 1 + len(orders)].sum(dim=-1).clamp_min(1e-8)
+    poe_q_l = []
+    w_ord_sum = w[..., 1 : 1 + len(orders)].sum(dim=-1).clamp_min(1e-8).reshape(-1)
 
     for oi, ec in enumerate(ord_edge_cache):
         if ec is None:
             continue
-        r, tok, fd_edge, p_v, s_disc_bt, b_bt, fd_y = ec
+        r, fd_edge, s_disc_bt, b_bt, fd_y = ec
         w_o = w[..., 1 + oi]
         coef = coef + w_o * (1.0 - (s_disc_bt / b_bt).clamp(0.0, 1.0))
         w_o_flat = w_o.reshape(-1)
         p_add_y = p_add_y + w_o_flat * fd_y
-        all_r_l.append(r)
-        all_t_l.append(tok)
-        poe_q_l.append((w_o_flat[r] / w_ord_sum.reshape(-1)[r]) * fd_edge)
-        all_pv_l.append(p_v)
+        poe_q_l.append((w_o_flat[r] / w_ord_sum[r]) * fd_edge)
 
     p_y = coef.reshape(-1) * py_cal + p_add_y
 
-    if all_r_l:
+    ps = gcache["poe"]
+    if ps is not None and poe_q_l:
         w_poe = w[..., -1].reshape(-1)
         alpha = torch.sigmoid(gate.poe_alpha_raw.float())
-        all_r = torch.cat(all_r_l)
-        all_t = torch.cat(all_t_l)
-        keys = all_r * V + all_t
-        uniq_keys, inv = torch.unique(keys, return_inverse=True)
-        q_bar = torch.zeros(uniq_keys.numel(), device=device, dtype=torch.float32)
-        q_bar.index_add_(0, inv, torch.cat(poe_q_l))
-        # p_v es idéntico para todas las copias del mismo par (r, t)
-        p_u = torch.zeros(uniq_keys.numel(), device=device, dtype=torch.float32)
-        p_u.scatter_reduce_(0, inv, torch.cat(all_pv_l), reduce="amax", include_self=False)
+        q_bar = torch.zeros(ps["n_uniq"], device=device, dtype=torch.float32)
+        q_bar.index_add_(0, ps["inv"], torch.cat(poe_q_l))
+        u_r = ps["u_r"]
+        p_u = (ps["lp_u"] * tau_flat[u_r] - logz_flat[u_r]).exp()
 
-        u_r = uniq_keys // V
-        u_t = uniq_keys % V
         q_sum = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
         q_sum.index_add_(0, u_r, q_bar)
         q_norm = q_bar / q_sum[u_r].clamp_min(1e-12)
@@ -411,20 +484,20 @@ def _eval_gate_on_subset(gate, cache: dict, row_mask: torch.Tensor, device: str,
         z_poe.index_add_(0, u_r, unnorm_poe)
         has_poe = z_poe > 1e-30
 
-        is_uy = (u_t == y_flat[u_r])
         p_poe_y = torch.zeros(n_pos_all, device=device, dtype=torch.float32)
-        if is_uy.any():
-            ur_y = u_r[is_uy]
-            val_y = torch.where(has_poe[ur_y], unnorm_poe[is_uy] / z_poe[ur_y].clamp_min(1e-30), torch.zeros_like(unnorm_poe[is_uy]))
+        if ps["ur_y"] is not None:
+            ur_y = ps["ur_y"]
+            uy_vals = unnorm_poe[ps["is_uy"]]
+            val_y = torch.where(has_poe[ur_y], uy_vals / z_poe[ur_y].clamp_min(1e-30), torch.zeros_like(uy_vals))
             p_poe_y.index_add_(0, ur_y, val_y)
         fallback = torch.where(has_poe, torch.zeros_like(w_poe), w_poe)
         p_y = p_y + w_poe * p_poe_y + fallback * py_cal
 
     nll_bt = -p_y.clamp_min(1e-30).log().view(n_rows_all, T)
-    valid_y = (cache["y"].to(device) != EOS_ID).float()
-    tb_bt = cache["tok_bytes"].to(device) * valid_y
-    lids_d = cache["lids"].to(device)
-    rm_d = row_mask.to(device)
+    valid_y = gcache["valid_y"]
+    tb_bt = gcache["tb_bt"]
+    lids_d = gcache["lids"]
+    rm_d = row_mask
 
     ln2 = math.log(2.0)
     bpb_total = nll_bt.new_zeros(())
@@ -442,15 +515,16 @@ def _eval_gate_on_subset(gate, cache: dict, row_mask: torch.Tensor, device: str,
     return bpb_total, bpb_by_lang
 
 
-def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cuda", steps: int = 350) -> tuple[dict, dict]:
-    """CV estratificada de 4 pliegues eligiendo λ_h óptimo y refit final en BPB exacto."""
+def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cuda", steps: int = 200) -> tuple[dict, dict]:
+    """CV estratificada de 4 pliegues (en GPU residente) y refit final en BPB exacto."""
     from memoria_v2 import MEMV2_ADDON_CODE
 
     mod_ns: dict = {"torch": torch, "nn": nn, "F": F}
     exec(MEMV2_ADDON_CODE, mod_ns)
     GateCls = mod_ns["MemV2GateModule"]
 
-    n_rows = cache["n_rows"]
+    gcache = _prepare_gpu_cache(cache, device)
+    n_rows = gcache["n_rows"]
     lids = cache["lids"].numpy()
     is_w = cache["is_wiki"].numpy()
     fold_ids = np.zeros(n_rows, dtype=np.int64)
@@ -459,20 +533,19 @@ def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cud
             idx = np.flatnonzero((lids == li) & (is_w == dw))
             for k, r_i in enumerate(idx):
                 fold_ids[r_i] = k % 4
-    fold_t = torch.from_numpy(fold_ids)
+    fold_t = torch.from_numpy(fold_ids).to(device)
 
-    # Baseline sin memoria (gate inicializado a w0=1)
-    all_mask = torch.ones(n_rows, dtype=torch.bool)
+    all_mask = torch.ones(n_rows, dtype=torch.bool, device=device)
     with torch.no_grad():
-        g0 = GateCls(len(cache["orders"]), hidden_size, mix_dim).to(device).eval()
+        g0 = GateCls(len(gcache["orders"]), hidden_size, mix_dim).to(device).eval()
         nn.init.constant_(g0.mlp2.bias, -20.0)
         g0.mlp2.bias.data[0] = 20.0
-        base_bpb, base_lang = _eval_gate_on_subset(g0, cache, all_mask, device)
+        base_bpb, base_lang = _eval_gate_on_subset(g0, gcache, all_mask, device)
     base_val = float(base_bpb.item())
     print(f"[MemV2 CV-4] Base neural BPB en FitSet ({n_rows} filas) = {base_val:.5f} | {base_lang}", flush=True)
 
-    lambdas = (1e-2, 3e-2, 1e-1)
-    best_lam = 3e-2
+    lambdas = (0.10,)
+    best_lam = 0.10
     best_cv = 1e9
     cv_report = {}
 
@@ -482,12 +555,15 @@ def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cud
             tr_m = fold_t != f
             va_m = fold_t == f
             torch.manual_seed(100 + f)
-            gate = GateCls(len(cache["orders"]), hidden_size, mix_dim).to(device).train()
-            opt = torch.optim.AdamW(gate.parameters(), lr=3e-3, weight_decay=0.0)
+            gate = GateCls(len(gcache["orders"]), hidden_size, mix_dim).to(device).train()
+            # v2.1: fijar tau_t === 1.0 estrictamente (cero distorsión de temperatura sobre filas vistas)
+            for p in gate.tau_proj.parameters():
+                p.requires_grad_(False)
+            opt = torch.optim.AdamW([p for p in gate.parameters() if p.requires_grad], lr=3e-3, weight_decay=0.0)
             best_f = 1e9
             for it in range(steps):
                 opt.zero_grad(set_to_none=True)
-                bpb_tr, _ = _eval_gate_on_subset(gate, cache, tr_m, device, state_drop=0.20)
+                bpb_tr, _ = _eval_gate_on_subset(gate, gcache, tr_m, device, state_drop=0.20)
                 reg_mlp = 1e-4 * (gate.mlp1.weight.pow(2).sum() + gate.mlp2.weight.pow(2).sum())
                 reg_h = lam_h * (gate.state_u.weight.pow(2).sum() + gate.state_v.weight.pow(2).sum() + gate.mix_proj.weight.pow(2).sum())
                 loss = bpb_tr + reg_mlp + reg_h
@@ -497,7 +573,7 @@ def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cud
                 if (it + 1) % 50 == 0 or it == steps - 1:
                     gate.eval()
                     with torch.no_grad():
-                        bv, _ = _eval_gate_on_subset(gate, cache, va_m, device, state_drop=0.0)
+                        bv, _ = _eval_gate_on_subset(gate, gcache, va_m, device, state_drop=0.0)
                     best_f = min(best_f, float(bv.item()))
                     gate.train()
             val_scores.append(best_f)
@@ -508,13 +584,14 @@ def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cud
             best_cv = mean_cv
             best_lam = lam_h
 
-    # Refit final sobre todo el FitSet con best_lam (250 pasos suaves para cero overfitting)
     torch.manual_seed(0)
-    gate_final = GateCls(len(cache["orders"]), hidden_size, mix_dim).to(device).train()
-    opt = torch.optim.AdamW(gate_final.parameters(), lr=3e-3, weight_decay=0.0)
+    gate_final = GateCls(len(gcache["orders"]), hidden_size, mix_dim).to(device).train()
+    for p in gate_final.tau_proj.parameters():
+        p.requires_grad_(False)
+    opt = torch.optim.AdamW([p for p in gate_final.parameters() if p.requires_grad], lr=3e-3, weight_decay=0.0)
     for _ in range(steps):
         opt.zero_grad(set_to_none=True)
-        bpb_tr, _ = _eval_gate_on_subset(gate_final, cache, all_mask, device, state_drop=0.20)
+        bpb_tr, _ = _eval_gate_on_subset(gate_final, gcache, all_mask, device, state_drop=0.20)
         reg_mlp = 1e-4 * (gate_final.mlp1.weight.pow(2).sum() + gate_final.mlp2.weight.pow(2).sum())
         reg_h = best_lam * (
             gate_final.state_u.weight.pow(2).sum()
@@ -527,6 +604,9 @@ def fit_gate_cv4(cache: dict, hidden_size: int, mix_dim: int, device: str = "cud
 
     gate_final.eval()
     sd = {k: v.detach().cpu() for k, v in gate_final.state_dict().items()}
+    del gcache
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
     return sd, {"base_bpb": base_val, "best_lam_h": best_lam, "best_cv4_bpb": best_cv, "delta_cv4_mbpb": round((best_cv - base_val) * 1000.0, 3), "cv_grid": cv_report}
 
 
@@ -623,14 +703,14 @@ def main():
     tok_bytes_np = _build_token_bytes_from_tokenizer(args.run / "ck_100" / "tokenizer.json")
     orders = DEFAULT_ORDERS
 
-    # Compartir T_fit (498.400 filas) y T_full (500.000 filas) para ck_075 y ck_100!
-    fit100 = select_stratified_fitset(lids, is_w, 420_000, 500_000, n_wiki_per_lang=320, n_web_per_lang=80)
-    fit075 = select_stratified_fitset(lids, is_w, 420_000, 500_000, n_wiki_per_lang=120, n_web_per_lang=30)
+    # v2.1: ventana menos memorizada [265k..365k) (vista 1 sola vez en Fase 1 con wiki_boost=1.6x, >6500 pasos EMA atrás!)
+    fit100 = select_stratified_fitset(lids, is_w, 265_000, 365_000, n_wiki_per_lang=320, n_web_per_lang=80)
+    fit075 = select_stratified_fitset(lids, is_w, 265_000, 365_000, n_wiki_per_lang=120, n_web_per_lang=30)
     # Asegurar que fit075 es subconjunto exacto de fit100
     assert np.isin(fit075, fit100).all()
 
     report: dict = {"base_run": str(args.run), "orders": list(orders), "cuts": {}, "fit_rows_total": 0}
-    t_fit_500 = work / "T_fit_498400"
+    t_fit_500 = work / "T_fit_498400_v21"
     t_full_500 = work / "T_full_500000"
 
     for pct_s in args.cuts.split(","):
@@ -657,10 +737,12 @@ def main():
             fit_rows = select_stratified_fitset(lids, is_w, pool_lo, rows_seen, n_wiki_per_lang=n_w, n_web_per_lang=n_b)
             t_fit_dir = work / f"T_fit_{ck_name}"
             t_full_dir = work / f"T_full_{ck_name}"
-            keep_m = np.ones(rows_seen, dtype=bool)
-            keep_m[fit_rows] = False
-            build_csr_exact64_tables(tok_mm, np.flatnonzero(keep_m), t_fit_dir, orders=orders)
-            build_csr_exact64_tables(tok_mm, np.arange(rows_seen, dtype=np.int64), t_full_dir, orders=orders)
+            if not (t_fit_dir / "info.json").is_file():
+                keep_m = np.ones(rows_seen, dtype=bool)
+                keep_m[fit_rows] = False
+                build_csr_exact64_tables(tok_mm, np.flatnonzero(keep_m), t_fit_dir, orders=orders)
+            if not (t_full_dir / "info.json").is_file():
+                build_csr_exact64_tables(tok_mm, np.arange(rows_seen, dtype=np.int64), t_full_dir, orders=orders)
 
         cache = extract_fit_cache(
             src_ck, tok_mm, lids, is_w, fit_rows, t_fit_dir, orders, tok_bytes_np, device=device, batch_size=args.batch_size

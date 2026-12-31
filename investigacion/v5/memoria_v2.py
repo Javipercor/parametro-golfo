@@ -103,7 +103,8 @@ def build_csr_exact64_tables(
 
     if rare_mask is None:
         rare_mask = compute_rare_token_mask(tok_mm, row_indices)
-    np.save(out_dir / "rare_mask.npy", rare_mask.astype(np.uint8))
+    if not (out_dir / "rare_mask.npy").exists():
+        np.save(out_dir / "rare_mask.npy", rare_mask.astype(np.uint8))
 
     info: dict = {
         "n_rows": int(len(row_indices)),
@@ -210,7 +211,8 @@ def build_csr_exact64_tables(
             flush=True,
         )
 
-    (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    if len(orders) > 1:
+        (out_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     return info
 
 
