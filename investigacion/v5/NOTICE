@@ -5,7 +5,9 @@ Obra derivada bajo licencia Apache-2.0 sobre:
 - alberti-v4 / Wave 7 y modal_w7.py (@Iznardo, PR #193, Apache-2.0)
 - moe128g-sobre-alberti-v4, moe128g-ns5 y moe128g-ns5-memoria (@Neorichi, PR #211, #212, #251, #255, Apache-2.0)
 - moe128-memoria (@pablosanchezcontento-afk, PR #246, Apache-2.0) — base inspiradora de Memoria Exacta Enriquecida v2
-- Golfo-Titán v3.1 y v4 (@Javipercor, PR #252, Apache-2.0)
+- Baciyelmo y Baciyelmo v2 (@fj-blanco, PR #253, #254, #264, #265, Apache-2.0) — corrección BPE, continuaciones léxicas, índice de frases singleton, protección bayesiana causal e interpolación temporal 80/20
+- Picaro V5 (@ArthurOstapenko, PR #280, #281, Apache-2.0) y ns5-memoria-interp (@VictorUceda, PR #273, #274, Apache-2.0) — autómata DFA UTF-8 RFC 3629 de 12 estados e interpolación 80/20 sobre modelos con memoria
+- Golfo-Titán v3.1, v4 y v5 (@Javipercor, PR #252, #269, #277, Apache-2.0)
 - Cauce Léxico (@EduardGilM), Pícaro (@ArthurOstapenko), Engram-MoE (@hsilvosa), Stack2/4 (@DAG00DAG33)
 
 Referencias científicas:
