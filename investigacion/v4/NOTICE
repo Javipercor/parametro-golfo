@@ -1,0 +1,23 @@
+Golfo-Titán v4 — Atribuciones y licencias (Apache-2.0)
+
+Esta obra se distribuye bajo licencia Apache-2.0 y deriva de código y diseños abiertos
+de la comunidad de CervantesLabs / parametro-golfo:
+
+- parametro-golfo (CervantesLabs, Apache-2.0):
+  https://github.com/cervanteslabs/parametro-golfo
+- alberti-v4 / Generación del 27 Wave 7 (@Iznardo, PR #193, Apache-2.0):
+  https://github.com/Iznardo/parametro-golfo/commit/f2c477a5346bbe77d010d7d870e1c80c0052278c
+- moe128g-sobre-alberti-v4 y moe128g-ns5 (@Neorichi, PR #211, #212 y #251, Apache-2.0):
+  https://github.com/Neorichi/parametro-golfo/commit/f8849b3991448825bb8951c474d7c38f4d86c2a2
+  https://github.com/Neorichi/parametro-golfo/commit/b81f4c3622fce8369250b5c5cfd1c639499dea41
+- Golfo-Titán v3.1 (@Javipercor, PR #252, Apache-2.0):
+  https://github.com/Javipercor/parametro-golfo/commit/83dd5c255ece826c67da945a211cebb5f49979f9
+- Cauce Léxico (@EduardGilM, PR #48, Apache-2.0), Pícaro (@ArthurOstapenko, PR #170),
+  Engram-MoE (@hsilvosa), Stack2/4 (@DAG00DAG33) y Brétema (@rubenfb23).
+
+Referencias técnicas:
+- Polar Express: Amsel et al. (2025), coeficientes minimax de ortogonalización.
+- AdEMAMix: Pagliardini et al. (ICLR 2025, arXiv:2409.03137).
+- Cautious Weight Decay (arXiv:2510.12402).
+- DeepSeekMoE (Dai et al., 2024, arXiv:2401.06066) y DeepSeek Engram.
+- lowbias32 hash finalizer (Chris Wellons, dominio público).
